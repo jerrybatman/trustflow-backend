@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { EscrowReleaseTransactionBuilderService } from './escrow-release-transaction-builder.service';
+import { RequestScopedCache } from '../common/request-scope/request-scoped-cache';
 
 describe('EscrowReleaseTransactionBuilderService multi-sig guard (#1082)', () => {
   const stellarConfig = {
@@ -25,7 +26,11 @@ describe('EscrowReleaseTransactionBuilderService multi-sig guard (#1082)', () =>
       simulateTransaction: jest.fn(),
     } as any;
 
-    const service = new EscrowReleaseTransactionBuilderService(rpcServer, stellarConfig);
+    const service = new EscrowReleaseTransactionBuilderService(
+      rpcServer,
+      stellarConfig,
+      new RequestScopedCache(),
+    );
 
     await expect(service.buildRelease('escrow-1', source)).rejects.toThrow(BadRequestException);
     expect(rpcServer.simulateTransaction).not.toHaveBeenCalled();
@@ -44,7 +49,11 @@ describe('EscrowReleaseTransactionBuilderService multi-sig guard (#1082)', () =>
       simulateTransaction: jest.fn(),
     } as any;
 
-    const service = new EscrowReleaseTransactionBuilderService(rpcServer, stellarConfig);
+    const service = new EscrowReleaseTransactionBuilderService(
+      rpcServer,
+      stellarConfig,
+      new RequestScopedCache(),
+    );
 
     await expect(service.buildRelease('escrow-2', source)).rejects.toThrow(/Multi-signature/i);
   });

@@ -1,4 +1,9 @@
-import { BadRequestException, Inject, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { SanitizedLogger } from '../common/logging/sanitized-logger';
 import {
   rpc as SorobanRpc,
@@ -12,6 +17,7 @@ import {
 import { StellarConfig } from '../stellar/stellar.config';
 import { config } from '../config/env.config';
 import { STELLAR_MEMO_MAX_BYTES } from './escrow-write.dto';
+import { RequestScopedCache } from '../common/request-scope/request-scoped-cache';
 
 export const SOROBAN_RPC_SERVER = 'SOROBAN_RPC_SERVER';
 export const ESCROW_WRITE_STELLAR_CONFIG = 'ESCROW_WRITE_STELLAR_CONFIG';
@@ -41,6 +47,21 @@ const BASIS_POINTS = 1_000n;
  * changed. Capping here keeps the timebound short regardless of configuration.
  */
 export const MAX_RELEASE_TX_VALIDITY_SECONDS = 300;
+
+/** Detects simulation errors meaning the deployed contract no longer matches our call. */
+export function describeContractMismatch(
+  error: string,
+  fn: string,
+  contractId: string,
+): string | null {
+  if (/non-existent contract function|Error\(WasmVm, MissingValue\)/i.test(error)) {
+    return `Function "${fn}" not found on contract ${contractId}. The backend may be out of date with the deployed contract.`;
+  }
+  if (/MismatchingParameterLen|Error\(WasmVm, UnexpectedSize\)/i.test(error)) {
+    return `Function "${fn}" on contract ${contractId} takes different arguments than the backend sent. The backend may be out of date with the deployed contract.`;
+  }
+  return null;
+}
 
 /** Clamp to [1s, 300s] and normalise fractional/invalid inputs. */
 export function clampReleaseTxValidity(seconds: number): number {
@@ -81,26 +102,12 @@ export class EscrowReleaseTransactionBuilderService {
   constructor(
     @Inject(SOROBAN_RPC_SERVER) private readonly rpcServer: SorobanRpc.Server,
     @Inject(ESCROW_WRITE_STELLAR_CONFIG) private readonly config: StellarConfig,
+    private readonly requestCache: RequestScopedCache,
   ) {}
 
   get isConfigured(): boolean {
     return Boolean(this.config.contractId);
   }
-
-  /** Detects simulation errors meaning the deployed contract no longer matches our call. */
-export function describeContractMismatch(
-  error: string,
-  fn: string,
-  contractId: string,
-): string | null {
-  if (/non-existent contract function|Error\(WasmVm, MissingValue\)/i.test(error)) {
-    return `Function "${fn}" not found on contract ${contractId}. The backend may be out of date with the deployed contract.`;
-  }
-  if (/MismatchingParameterLen|Error\(WasmVm, UnexpectedSize\)/i.test(error)) {
-    return `Function "${fn}" on contract ${contractId} takes different arguments than the backend sent. The backend may be out of date with the deployed contract.`;
-  }
-  return null;
-}
 
   async buildRelease(
     contractEscrowId: string,
@@ -123,7 +130,12 @@ export function describeContractMismatch(
       }
     }
 
-    const account = await this.rpcServer.getAccount(sourceAccount);
+    // Memoized per-request (#902): a caller that already read this account's state earlier
+    // in the same request (e.g. to validate it) gets the cached read instead of a second
+    // identical Soroban RPC call.
+    const account = await this.requestCache.memoize(`soroban:getAccount:${sourceAccount}`, () =>
+      this.rpcServer.getAccount(sourceAccount),
+    );
     this.assertSingleSignatureAccount(account, sourceAccount);
     const contract = new Contract(this.config.contractId);
     const operation = contract.call(
@@ -152,7 +164,14 @@ export function describeContractMismatch(
     // Simulate explicitly so the resource fee estimated from the contract invocation is
     // actually used. Relying on the flat BASE_FEE (or on prepareTransaction's implicit
     // simulation) left above-baseline invocations under-funded at submission time.
-    const simulation = await this.rpcServer.simulateTransaction(buildWithFee(BASE_FEE).build());
+    //
+    // Memoized per-request (#902), keyed by contract + entrypoint + args, so a caller that
+    // already simulated this exact release earlier in the same request doesn't pay for an
+    // identical Soroban RPC round-trip twice.
+    const simulation = await this.requestCache.memoize(
+      `soroban:simulate:${this.config.contractId}:${RELEASE_ENTRYPOINT}:${contractEscrowId}:${sourceAccount}:${memo ?? ''}`,
+      () => this.rpcServer.simulateTransaction(buildWithFee(BASE_FEE).build()),
+    );
     if (SorobanRpc.Api.isSimulationError(simulation)) {
       throw new Error(
         `Release simulation failed for escrow ${contractEscrowId}: ${simulation.error}`,
